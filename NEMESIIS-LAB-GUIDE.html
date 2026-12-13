@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NemesIIS Practice Lab - Deployment Guide (A to Z)</title>
+<style>
+  @page { size: A4; margin: 18mm 16mm 20mm; }
+  html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  body { font-family: "DejaVu Sans", "Segoe UI", Arial, sans-serif; font-size: 10.3pt; color: #1f2328; line-height: 1.45; margin: 0; }
+  h1 { color: #0b3d91; font-size: 25pt; line-height: 1.1; margin: 0 0 8pt; }
+  h2 { color: #0b3d91; font-size: 15pt; margin: 18pt 0 6pt; border-bottom: 2px solid #d0d7de; padding-bottom: 3pt; page-break-after: avoid; }
+  h3 { color: #0b3d91; font-size: 11.5pt; margin: 11pt 0 4pt; page-break-after: avoid; }
+  p { margin: 5pt 0; }
+  ul, ol { margin: 4pt 0 6pt 0; padding-left: 18pt; }
+  li { margin: 2pt 0; }
+  code { font-family: "DejaVu Sans Mono", Consolas, monospace; font-size: 8.8pt; background: #f6f8fa; padding: 1px 3px; border-radius: 3px; }
+  pre { background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 5px; padding: 7pt 9pt; font-size: 8.7pt; line-height: 1.35; white-space: pre-wrap; word-break: break-word; page-break-inside: avoid; }
+  pre code { background: none; padding: 0; font-size: 8.7pt; }
+  table { border-collapse: collapse; width: 100%; font-size: 9.2pt; margin: 6pt 0 10pt; page-break-inside: avoid; }
+  th, td { border: 1px solid #d0d7de; padding: 4.5pt 6pt; text-align: left; vertical-align: top; }
+  th { background: #eef2f6; font-weight: 600; }
+  .box { border-left: 4px solid; padding: 7pt 9pt; margin: 8pt 0; border-radius: 0 5px 5px 0; page-break-inside: avoid; }
+  .box p:first-child { margin-top: 0; }
+  .box p:last-child { margin-bottom: 0; }
+  .warn { background: #fff8e1; border-color: #d4a72c; }
+  .danger { background: #ffebe9; border-color: #cf222e; }
+  .info { background: #ddf4ff; border-color: #0969da; }
+  .ok { background: #dafbe1; border-color: #1a7f37; }
+  .cover { page-break-after: always; padding-top: 42mm; }
+  .cover h1 { font-size: 32pt; }
+  .cover .sub { font-size: 15pt; color: #57606a; margin-top: 6pt; }
+  .cover .rule { width: 90mm; height: 3pt; background: #0b3d91; margin: 14pt 0 16pt; }
+  .cover .meta { margin-top: 26mm; font-size: 9.5pt; color: #57606a; line-height: 1.6; }
+  .toc { page-break-after: always; }
+  .toc ol { line-height: 1.65; font-size: 11pt; }
+  .small { font-size: 9pt; color: #57606a; }
+  .kv td:first-child { width: 34%; font-weight: 600; background: #f6f8fa; }
+  .diagram { border: 1px solid #d0d7de; border-radius: 6px; padding: 9pt 11pt; background: #fbfcfd; font-family: "DejaVu Sans Mono", Consolas, monospace; font-size: 8.5pt; line-height: 1.5; white-space: pre; page-break-inside: avoid; }
+  .footer-note { margin-top: 18pt; padding-top: 6pt; border-top: 1px solid #d0d7de; font-size: 8.6pt; color: #57606a; }
+</style>
+</head>
+<body>
+
+<!-- ============================ COVER ============================ -->
+<section class="cover">
+  <h1>NemesIIS Practice Lab</h1>
+  <div class="sub">Deployment Guide &mdash; A to Z</div>
+  <div class="rule"></div>
+  <p style="font-size:11pt;color:#57606a;margin-top:0">Windows Server 2022 &middot; IIS + ASP.NET 4.x &middot; CVE-2026-142748</p>
+
+  <div class="box danger" style="margin-top:16pt">
+    <p><strong>Intentionally vulnerable system.</strong> This guide builds a lab target for authorized security training only. Keep it on the isolated libvirt networks, never bridge it, never port-forward it, and never expose it to the internet.</p>
+  </div>
+
+  <div class="meta">
+    Project: <code>windows-iis-lab</code><br>
+    Target VM: <code>vm01</code> (WINLAB-BASE), app at <code>http://10.78.0.11:8080/</code><br>
+    Lab credentials: <code>vagrant</code> / <code>vagrant</code> (lab only)<br>
+    Guide version: 1.0 &middot; 2026-12-13
+  </div>
+</section>
+
+<!-- ============================ TOC ============================ -->
+<section class="toc">
+  <h2 style="margin-top:0">Contents</h2>
+  <ol>
+    <li>What you are building</li>
+    <li>Requirements</li>
+    <li>Project layout</li>
+    <li>Deploy in one command</li>
+    <li>Step by step (A to N)</li>
+    <li>Defender exclusions (read this)</li>
+    <li>Verify the target</li>
+    <li>Snapshots and reset</li>
+    <li>Isolation and safety</li>
+    <li>Troubleshooting</li>
+    <li>Command cheat sheet</li>
+    <li>Cleanup</li>
+    <li>Authorized use</li>
+  </ol>
+  <p class="small">Everything in this guide is driven by the project's own <code>./lab</code> script and the two NemesIIS helpers in <code>host/</code>.</p>
+</section>
+
+<!-- ============================ 1 ============================ -->
+<h2>1. What you are building</h2>
+
+<p>One Windows Server 2022 evaluation VM running IIS and ASP.NET 4.x, deliberately left on the pre-patch .NET Framework build so CVE-2026-142748 (NemesIIS) can be practised against it. The VM is managed by KVM/libvirt and provisioned with Vagrant + Packer.</p>
+
+<div class="diagram">  Linux host (KVM / libvirt / Vagrant)
+  |
+  |-- winlab-nat   10.77.0.0/24   NAT, outbound only (WinRM, updates)
+  |     `-- vm01  10.77.0.11
+  |
+  `-- winlab-lab   10.78.0.0/24   isolated; host <-> VM, VM <-> VM
+        `-- vm01  10.78.0.11      IIS + ASP.NET, http://10.78.0.11:8080/</div>
+
+<h3>Vulnerable state (do not "fix" it)</h3>
+<table class="kv">
+  <tr><td>.NET Framework</td><td>4.8 in-box; <code>System.Web.dll</code> <strong>4.8.4465.0</strong>. Fixed build is 4.8.4813.0.</td></tr>
+  <tr><td>Windows updates</td><td>Baseline VM has <code>install_updates: false</code>; the December 2026 .NET cumulative (KB5139776 on Server 2022) is <strong>not</strong> installed.</td></tr>
+  <tr><td>ASP.NET config</td><td><code>application/web.config</code> has <strong>no targetFramework</strong> on <code>&lt;compilation&gt;</code> / <code>&lt;httpRuntime&gt;</code>, so legacy path handling is enabled. <code>debug="false"</code>, no <code>defaultLanguage</code>.</td></tr>
+  <tr><td>App pool</td><td><code>LabAppPool</code>: CLR v4.0, Integrated pipeline, 32-bit disabled.</td></tr>
+  <tr><td>Site</td><td><code>LabApp</code> on port 8080, root anonymous, <code>/secure</code> Windows auth.</td></tr>
+</table>
+
+<div class="box info">
+  <p>The optional <code>vm02</code> (role <code>updated</code>) installs Windows security updates, including the NemesIIS fix. Use it for patched-vs-unpatched comparison.</p>
+</div>
+
+<!-- ============================ 2 ============================ -->
+<h2>2. Requirements</h2>
+
+<table>
+  <tr><th>Item</th><th>Requirement</th></tr>
+  <tr><td>Host OS</td><td>Linux with KVM/libvirt (the project targets Rocky/Fedora-family and Arch/Debian hosts).</td></tr>
+  <tr><td>CPU / RAM</td><td>Hardware virtualisation enabled; 4+ vCPUs and 8 GB RAM recommended for the build, 6 GB for the VM.</td></tr>
+  <tr><td>Disk</td><td>~6 GB for media, ~60 GB per VM, plus box-build space. Use <code>LAB_DATA_DIR</code> to put data on a large disk.</td></tr>
+  <tr><td>Software</td><td><code>virsh</code>, <code>qemu-img</code>, <code>packer</code>, <code>vagrant</code> (2.4.x), <code>curl</code>, <code>python3</code> + PyYAML, <code>xorriso</code>, <code>vagrant-libvirt</code>.</td></tr>
+  <tr><td>Network</td><td>Outbound internet on the host and on <code>winlab-nat</code> (media download, Windows Update for vm02).</td></tr>
+</table>
+
+<p>Run <code>./lab doctor</code> at any time to check the host. <code>./lab deps</code> installs the packages and the Vagrant plugin; if it adds you to the <code>libvirt</code>/<code>kvm</code> groups, log out and back in.</p>
+
+<!-- ============================ 3 ============================ -->
+<h2>3. Project layout</h2>
+
+<pre><code>windows-iis-lab/
+├── deploy-nemesiis-lab.sh      one-command deployment (this guide)
+├── NEMESIIS-LAB.md             short reference notes
+├── NEMESIIS-LAB-GUIDE.pdf      this document
+├── lab                         main control script
+├── Vagrantfile                 VM definitions
+├── application/                sample ASP.NET app (vulnerable web.config)
+├── config/
+│   ├── lab.yml                 VMs, roles, IPs, update settings
+│   ├── lab.env                 media URLs, credentials, box name
+│   ├── local.env               machine overrides (git-ignored)
+│   └── libvirt/                winlab-nat + winlab-lab network XML
+├── scripts/                    guest provisioning PowerShell
+├── packer/                     Windows box build
+├── unattended/                 autounattend + WinRM setup
+├── host/                       host-side helpers
+│   ├── nemesiis-check.sh       run public PoC + classify result
+│   └── nemesiis-defender-report.ps1
+└── reports/                    inventories, comparisons, check logs</code></pre>
+
+<!-- ============================ 4 ============================ -->
+<h2>4. Deploy in one command</h2>
+
+<pre><code>cd windows-iis-lab
+./deploy-nemesiis-lab.sh --yes</code></pre>
+
+<p>The script runs the one-time host setup, downloads media if needed, builds the box if needed, provisions <code>vm01</code>, adds the Defender exclusions, saves the <code>nemesiis-lab</code> snapshot, and prints the summary. It is idempotent: re-running reuses existing media, box, VM and snapshots.</p>
+
+<table>
+  <tr><th>Option</th><th>Effect</th></tr>
+  <tr><td><code>--with-vm02</code></td><td>Also build the patched comparison VM (takes 1-2 h, mostly Windows Update).</td></tr>
+  <tr><td><code>--no-defender-exclusion</code></td><td>Skip the Defender exclusions. The lab is safer but the PoC will be blocked.</td></tr>
+  <tr><td><code>--no-snapshot</code></td><td>Do not save the post-setup <code>nemesiis-lab</code> snapshot.</td></tr>
+  <tr><td><code>--verify --poc-dir &lt;dir&gt;</code></td><td>Run <code>host/nemesiis-check.sh</code> after deployment.</td></tr>
+  <tr><td><code>--deps</code></td><td>Run <code>./lab deps</code> (installs host packages; sudo).</td></tr>
+  <tr><td><code>--yes</code></td><td>No confirmation prompt (required for unattended).</td></tr>
+</table>
+
+<div class="box warn">
+  <p><strong>First run is not instant:</strong> ~6 GB media download and a 30-45 minute box build. Provisioning the baseline VM is ~10 minutes because it installs no Windows updates.</p>
+</div>
+
+<!-- ============================ 5 ============================ -->
+<h2>5. Step by step (A to N)</h2>
+
+<table>
+  <tr><th style="width:6%">Step</th><th style="width:40%">Command</th><th>What it does / expected result</th></tr>
+  <tr><td>A</td><td><code>cd windows-iis-lab</code></td><td>Enter the project directory on the Linux host.</td></tr>
+  <tr><td>B</td><td><code>./lab deps</code></td><td>Installs KVM/libvirt/OVMF/Packer/Vagrant/vagrant-libvirt. May need sudo; re-login if groups change.</td></tr>
+  <tr><td>C</td><td><code>./lab doctor</code></td><td>Checks tools, <code>/dev/kvm</code>, libvirt, pool, networks, media, box, data dir and disk space.</td></tr>
+  <tr><td>D</td><td><code>./lab host-setup</code></td><td>Creates the <code>winlab</code> storage pool and the two libvirt networks. Idempotent.</td></tr>
+  <tr><td>E</td><td><code>./lab media</code></td><td>Downloads and checksum-verifies the Windows Server 2022 eval ISO and virtio-win ISO (~6 GB).</td></tr>
+  <tr><td>F</td><td><code>./lab box</code></td><td>Builds the Windows Server 2022 Vagrant box with Packer (~30-45 min, once).</td></tr>
+  <tr><td>G</td><td><code>./lab up vm01</code></td><td>Creates and provisions the VM: OS, .NET 4.8, IIS, sample app; snapshots <code>app-configured</code> and <code>provisioned</code>.</td></tr>
+  <tr><td>H</td><td><code>./lab status</code></td><td>Shows state, IPs, snapshots and HTTP health. App should answer <code>http://10.78.0.11:8080/</code> with 200.</td></tr>
+  <tr><td>I</td><td><code>./lab ps vm01 "Add-MpPreference -ExclusionPath ..."</code></td><td>Adds the two Defender exclusions (the deployment script does this automatically). See section 6.</td></tr>
+  <tr><td>J</td><td><code>./lab snapshot save vm01 nemesiis-lab "..."</code></td><td>Saves the working state after the exclusions. The VM is briefly shut down for the UEFI snapshot and restarted.</td></tr>
+  <tr><td>K</td><td><code>./host/nemesiis-check.sh http://10.78.0.11:8080 &lt;poc-dir&gt;</code></td><td>Runs the public PoC and classifies the result. Expected: <code>VULNERABLE</code>, exit 0. See section 7.</td></tr>
+  <tr><td>L</td><td><code>./lab ps vm01 "Get-MpThreatDetection | ..."</code></td><td>Telemetry. Or run <code>host/nemesiis-defender-report.ps1</code> inside the guest.</td></tr>
+  <tr><td>M</td><td><code>./lab reset vm01 nemesiis-lab</code></td><td>Reset to the working snapshot at any time. See section 8.</td></tr>
+  <tr><td>N</td><td><code>./lab destroy vm01</code></td><td>Remove the VM and its snapshots when finished. See section 12.</td></tr>
+</table>
+
+<div class="box info">
+  <p>Manual equivalent of the one-command deploy: <code>./lab deps</code> &rarr; <code>./lab host-setup</code> &rarr; <code>./lab media</code> &rarr; <code>./lab box</code> &rarr; <code>./lab up vm01</code> &rarr; exclusions &rarr; snapshot &rarr; verify.</p>
+</div>
+
+<!-- ============================ 6 ============================ -->
+<h2>6. Defender exclusions (read this)</h2>
+
+<p>The deployment adds two Microsoft Defender path exclusions <strong>inside the lab VM</strong>:</p>
+
+<pre><code>C:\Windows\Microsoft.NET\Framework64\v4.0.30319\Temporary ASP.NET Files
+C:\Windows\Microsoft.NET\Framework\v4.0.30319\Temporary ASP.NET Files</code></pre>
+
+<h3>Why they are needed</h3>
+<p>The exploit makes ASP.NET generate a page source file (<code>App_Web_*.vb</code>) in those directories and hand it to <code>vbc.exe</code>. Defender's signature <code>Exploit:Script/IISNemes.A!gen</code> quarantines that generated file, so the page compiles but returns HTTP 500 and the PoC cannot run. With the exclusions, the page compiles and the PoC can execute.</p>
+
+<h3>Scope and risk</h3>
+<ul>
+  <li>Only those two directories lose real-time scanning. Real-time protection remains enabled for the rest of the VM.</li>
+  <li>This is a lab-only trade-off. Do not add these exclusions on a machine you care about.</li>
+  <li>Without the exclusions, <code>host/nemesiis-check.sh</code> reports <code>BLOCKED</code> (exit 3) instead of <code>VULNERABLE</code> (exit 0).</li>
+</ul>
+
+<h3>Verify and remove</h3>
+<pre><code># inside the guest, via the project's WinRM helper
+./lab ps vm01 "(Get-MpPreference).ExclusionPath"
+
+./lab ps vm01 "Remove-MpPreference -ExclusionPath 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\Temporary ASP.NET Files','C:\Windows\Microsoft.NET\Framework\v4.0.30319\Temporary ASP.NET Files'"</code></pre>
+
+<div class="box warn">
+  <p><code>deploy-nemesiis-lab.sh</code> adds these exclusions by default. Pass <code>--no-defender-exclusion</code> to skip them; the lab will then be fully defended and the PoC will report <code>BLOCKED</code>.</p>
+</div>
+
+<!-- ============================ 7 ============================ -->
+<h2>7. Verify the target</h2>
+
+<p>Use the public PoC from the host (it reaches the lab network):</p>
+
+<pre><code>git clone --depth 1 https://github.com/dinosn/CVE-2026-142748 /tmp/CVE-2026-142748
+./host/nemesiis-check.sh http://10.78.0.11:8080 /tmp/CVE-2026-142748</code></pre>
+
+<p>Expected on a working target:</p>
+<pre><code>target=http://10.78.0.11:8080 winsxs=x86_netfx4-aspnet_webadmin_..._4.0.15806.0_...
+status=HTTP/1.1 200 OK
+result=VULNERABLE marker=NEMESIIS-RCE:WINLAB-BASE</code></pre>
+
+<h3>Exit codes</h3>
+<table>
+  <tr><th>Code</th><th>Meaning</th></tr>
+  <tr><td>0</td><td><code>VULNERABLE</code> - marker or <code>X-NemesIIS</code> header received.</td></tr>
+  <tr><td>1</td><td><code>NOT CONFIRMED</code> - unknown/unreachable; inspect the log.</td></tr>
+  <tr><td>2</td><td>Setup error - <code>poc.py</code> not found or a missing tool.</td></tr>
+  <tr><td>3</td><td><code>BLOCKED</code> - page compiled but injected code did not run. Usually Defender; check the telemetry.</td></tr>
+  <tr><td>4</td><td><code>PATCHED</code> - the build rejects the request shape (fixed System.Web).</td></tr>
+</table>
+
+<p>Logs are written to <code>reports/nemesiis/check-*.log</code>.</p>
+
+<!-- ============================ 8 ============================ -->
+<h2>8. Snapshots and reset</h2>
+
+<p>WinLab uses KVM snapshots as its reset path. UEFI VMs must be shut down for a snapshot; <code>./lab</code> handles that automatically.</p>
+
+<pre><code>./lab snapshot list vm01
+./lab snapshot save vm01 nemesiis-lab "NemesIIS lab: legacy config + Defender exclusions"
+./lab reset vm01 nemesiis-lab</code></pre>
+
+<table>
+  <tr><th>Snapshot</th><th>State</th></tr>
+  <tr><td><code>app-configured</code></td><td>OS, .NET 4.8, IIS and app configured; before Windows updates; <strong>no</strong> Defender exclusions.</td></tr>
+  <tr><td><code>provisioned</code></td><td>Fully provisioned, reports collected; <strong>no</strong> NemesIIS exclusions (unless they were added before this snapshot).</td></tr>
+  <tr><td><code>nemesiis-lab</code></td><td>Created after the exclusions; this is the working vulnerable target.</td></tr>
+</table>
+
+<div class="box warn">
+  <p>Restoring <code>app-configured</code> or <code>provisioned</code> reverts the Defender exclusions. Use <code>nemesiis-lab</code> when you want the PoC to work.</p>
+</div>
+
+<!-- ============================ 9 ============================ -->
+<h2>9. Isolation and safety</h2>
+
+<ul>
+  <li><strong>winlab-nat 10.77.0.0/24</strong> - NAT, outbound only (Vagrant/WinRM, Windows Update).</li>
+  <li><strong>winlab-lab 10.78.0.0/24</strong> - isolated; host &lt;-&gt; VM and VM &lt;-&gt; VM only, no forwarding.</li>
+  <li>The VM is intentionally vulnerable. Do not bridge it, do not add port forwards, and never expose port 8080 beyond the isolated network.</li>
+  <li>The Windows Server 2022 evaluation is for lab use and expires; do not treat it as production.</li>
+  <li>Credentials <code>vagrant</code>/<code>vagrant</code> are lab-only.</li>
+</ul>
+
+<div class="box danger">
+  <p>Never run this lab on a network you do not own, and never point the PoC or any scanning tool at systems without written authorization.</p>
+</div>
+
+<!-- ============================ 10 ============================ -->
+<h2>10. Troubleshooting</h2>
+
+<table>
+  <tr><th style="width:32%">Symptom</th><th>Cause / fix</th></tr>
+  <tr><td><code>./lab doctor</code> reports missing tools</td><td>Run <code>./lab deps</code> once, then re-login if it added you to <code>libvirt</code>/<code>kvm</code>.</td></tr>
+  <tr><td><code>/dev/kvm</code> not accessible</td><td>Enable hardware virtualisation, install the KVM group packages, log out and back in.</td></tr>
+  <tr><td><code>vagrant</code> fails with a TMPDIR error</td><td><code>export TMPDIR=/tmp</code> (or another writable path) before running <code>./lab</code>.</td></tr>
+  <tr><td>Box build fails</td><td>Check disk space and the media checksums; re-run <code>./lab box</code>. Use <code>./lab clean</code> to remove build leftovers.</td></tr>
+  <tr><td><code>./lab ps</code> fails</td><td>It uses <code>vagrant winrm</code>; check Vagrant 2.4.x and that the VM is running. Run <code>./lab doctor</code>.</td></tr>
+  <tr><td>App returns 404/500, PoC not confirmed</td><td>Run <code>./host/nemesiis-check.sh</code> and read the log. Exit 3 means Defender blocked it; check section 6.</td></tr>
+  <tr><td>Disk full on the host</td><td>Set <code>LAB_DATA_DIR</code> in <code>config/local.env</code> to a larger disk, then re-run the deployment.</td></tr>
+  <tr><td>vm02 update phase fails</td><td>Restore <code>app-configured</code> and re-run: <code>./lab snapshot restore vm02 app-configured &amp;&amp; ./lab up vm02</code>.</td></tr>
+</table>
+
+<!-- ============================ 11 ============================ -->
+<h2>11. Command cheat sheet</h2>
+
+<table>
+  <tr><th>Task</th><th>Command</th></tr>
+  <tr><td>Full deploy</td><td><code>./deploy-nemesiis-lab.sh --yes</code></td></tr>
+  <tr><td>Host check</td><td><code>./lab doctor</code></td></tr>
+  <tr><td>Status</td><td><code>./lab status</code></td></tr>
+  <tr><td>Start / stop</td><td><code>./lab start vm01</code> &middot; <code>./lab halt vm01</code></td></tr>
+  <tr><td>PowerShell in guest</td><td><code>./lab ps vm01 "&lt;command&gt;"</code></td></tr>
+  <tr><td>RDP</td><td><code>./lab rdp vm01</code></td></tr>
+  <tr><td>Console</td><td><code>./lab console vm01</code></td></tr>
+  <tr><td>Snapshots</td><td><code>./lab snapshot list vm01</code> &middot; <code>./lab reset vm01 nemesiis-lab</code></td></tr>
+  <tr><td>Reports</td><td><code>./lab reports</code> &middot; <code>./lab verify</code></td></tr>
+  <tr><td>PoC check</td><td><code>./host/nemesiis-check.sh http://10.78.0.11:8080 &lt;poc-dir&gt;</code></td></tr>
+  <tr><td>Destroy lab</td><td><code>./lab destroy vm01</code></td></tr>
+</table>
+
+<!-- ============================ 12 ============================ -->
+<h2>12. Cleanup</h2>
+
+<pre><code>./lab destroy vm01        # delete the VM, snapshots and UEFI vars; reports are kept
+./lab clean               # remove build leftovers; ISOs and the VirtIO set are kept</code></pre>
+
+<p>To remove everything, delete the storage pool data under <code>LAB_DATA_DIR</code> (default <code>&lt;project&gt;/.data</code>, or <code>/var/lib/winlab</code> on the reference host) and the Vagrant box with <code>vagrant box remove winlab/win2022-eval</code>. The Windows ISO and virtio-win ISO are cached under <code>LAB_DATA_DIR/media</code> if you want to keep them for a rebuild.</p>
+
+<!-- ============================ 13 ============================ -->
+<h2>13. Authorized use</h2>
+
+<p>This lab is for security training on systems you own or are explicitly authorised to test. The deployment creates an intentionally vulnerable host; it does not authorise any use against third parties. If you share the lab or the deployment files, include these safety notes and keep the VM on the isolated networks described in section 9.</p>
+
+<div class="footer-note">
+  <p><strong>Files:</strong> <code>deploy-nemesiis-lab.sh</code> &middot; <code>NEMESIIS-LAB.md</code> &middot; <code>host/nemesiis-check.sh</code> &middot; <code>host/nemesiis-defender-report.ps1</code></p>
+  <p><strong>Reference:</strong> CVE-2026-142748 (NemesIIS). Fixed .NET Framework builds include <code>System.Web.dll</code> 4.8.4813.0, 4.8.9366.0 and 4.7.4152.0. The baseline VM intentionally keeps the pre-fix in-box build.</p>
+</div>
+
+</body>
+</html>

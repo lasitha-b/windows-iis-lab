@@ -1,0 +1,405 @@
+#!/usr/bin/env bash
+# WinLab control script. Run ./lab help for the command list.
+source "$(dirname "$(readlink -f "$0")")/host/lib.sh"
+load_config
+cd "$PROJECT_ROOT"
+export VAGRANT_DEFAULT_PROVIDER=libvirt
+
+CONFIG_PHASE='prepare,upload-scripts,upload-app,bootstrap,dotnet,iis,app'
+SNAP_CONFIGURED='app-configured'
+SNAP_PROVISIONED='provisioned'
+
+usage() {
+  cat <<EOF
+${C_BOLD}WinLab${C_RESET} - Windows Server 2022 IIS lab on KVM/libvirt + Vagrant
+
+${C_BOLD}One-time setup${C_RESET}
+  ./lab deps                  install KVM/libvirt/OVMF/Packer/Vagrant/vagrant-libvirt
+  ./lab host-setup            create the libvirt storage pool and the winlab networks
+  ./lab media                 download + verify the Windows eval ISO and VirtIO drivers
+  ./lab box [--force]         build the Windows Server 2022 Vagrant box (Packer, ~30-45 min)
+  ./lab setup                 host-setup + media + box
+
+${C_BOLD}Lab lifecycle${C_RESET}
+  ./lab up [vm...]            create + provision in phases, with automatic KVM snapshots:
+                                1. OS, .NET, IIS, sample app      -> snapshot '${SNAP_CONFIGURED}'
+                                2. updates (vm02), scan, reports  -> snapshot '${SNAP_PROVISIONED}'
+  ./lab status                VM state, addresses, snapshots, HTTP health from the host
+  ./lab start|halt [vm...]    boot / shut down (no provisioning)
+  ./lab provision [vm] [-- vagrant args]   re-run provisioners (idempotent)
+  ./lab destroy [vm...]       delete VMs, their snapshots and UEFI variable stores (reports are kept)
+  ./lab rebuild [vm...]       destroy + up (full reinstall of the lab, not the box)
+
+${C_BOLD}KVM snapshots${C_RESET} (libvirt internal qcow2 snapshots; VMs are shut down for UEFI)
+  ./lab snapshot save <vm|all> <name> [description]
+  ./lab snapshot list [vm|all]
+  ./lab snapshot restore <vm|all> <name>
+  ./lab snapshot delete <vm|all> <name>
+  ./lab reset [vm|all] [name] restore a snapshot and boot (default: all, '${SNAP_PROVISIONED}')
+
+${C_BOLD}Access and reports${C_RESET}
+  ./lab rdp <vm>              Remote Desktop (FreeRDP) over the isolated lab network
+  ./lab ps <vm> <command>     run an elevated PowerShell command over WinRM
+  ./lab console <vm>          VNC console (virt-viewer, or the address to connect to)
+  ./lab reports               collect inventories, download to ./reports, compare
+  ./lab compare               rebuild reports/comparison.{md,html,json} from downloaded inventories
+  ./lab verify                print all verification checks; exit 1 on any FAIL
+  ./lab screenshot [file]     PNG of the box-build VM screen (headless Packer build)
+  ./lab doctor                check the host setup
+  ./lab clean                 remove build leftovers in \$LAB_DATA_DIR/build (keeps ISOs)
+EOF
+}
+
+# --------------------------------------------------------------- helpers
+all_vms() { lab_vm_names; }
+
+resolve_vms() { # args -> global array VMS ("all" or no args = every VM); dies on unknown names
+  local v known
+  mapfile -t ALL_VMS < <(all_vms)
+  [[ ${#ALL_VMS[@]} -gt 0 ]] || die 'no VMs defined in config/lab.yml'
+  if [[ $# -eq 0 || "$1" == all ]]; then VMS=("${ALL_VMS[@]}"); return; fi
+  known=" ${ALL_VMS[*]} "
+  VMS=()
+  for v in "$@"; do
+    [[ "$known" == *" $v "* ]] || die "unknown VM '$v' (known: ${ALL_VMS[*]})"
+    VMS+=("$v")
+  done
+}
+
+vm_field() { # vm field
+  python3 - "$PROJECT_ROOT/config/lab.yml" "$1" "$2" <<'PY'
+import sys, yaml
+cfg = yaml.safe_load(open(sys.argv[1]))
+for vm in cfg["vms"]:
+    if vm["name"] == sys.argv[2]:
+        v = vm.get(sys.argv[3], cfg.get("defaults", {}).get(sys.argv[3], ""))
+        print(str(v).lower() if isinstance(v, bool) else v)
+PY
+}
+
+update_passes() {
+  python3 -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1])).get("updates",{}).get("passes",3))' \
+    "$PROJECT_ROOT/config/lab.yml"
+}
+
+dom_state() { virsh_lab domstate "$(domain_of "$1")" 2>/dev/null | head -1 || true; }
+dom_exists() { virsh_lab dominfo "$(domain_of "$1")" >/dev/null 2>&1; }
+
+wait_shutoff() { # vm timeout_s
+  local d; d="$(domain_of "$1")"
+  for ((i = 0; i < ${2:-600}; i += 5)); do
+    [[ "$(dom_state "$1")" == "shut off" ]] && return 0
+    sleep 5
+  done
+  return 1
+}
+
+graceful_halt() { # vm...
+  local vm running=()
+  for vm in "$@"; do [[ "$(dom_state "$vm")" == running ]] && running+=("$vm"); done
+  [[ ${#running[@]} -gt 0 ]] || return 0
+  info "shutting down ${running[*]} (Windows shutdown via WinRM)"
+  if ! vagrant halt "${running[@]}"; then
+    warn 'graceful halt failed; asking libvirt for an ACPI shutdown'
+    for vm in "${running[@]}"; do virsh_lab shutdown "$(domain_of "$vm")" >/dev/null 2>&1 || true; done
+  fi
+  for vm in "${running[@]}"; do
+    wait_shutoff "$vm" 600 || die "$vm did not shut down within 10 minutes"
+  done
+  ok "shut off: ${running[*]}"
+}
+
+snap_exists() { virsh_lab snapshot-info "$(domain_of "$1")" --snapshotname "$2" >/dev/null 2>&1; }
+
+snapshot_save() { # name description vm...
+  local name="$1" desc="$2"; shift 2
+  local vm d was_running=()
+  [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || die "snapshot name may only contain letters, digits, . _ -"
+  for vm in "$@"; do dom_exists "$vm" || die "$vm has no libvirt domain yet (./lab up $vm)"; done
+  for vm in "$@"; do [[ "$(dom_state "$vm")" == running ]] && was_running+=("$vm"); done
+  step "Snapshot '$name': $*"
+  graceful_halt "$@"
+  for vm in "$@"; do
+    d="$(domain_of "$vm")"
+    if snap_exists "$vm" "$name"; then
+      virsh_lab snapshot-delete "$d" --snapshotname "$name" >/dev/null
+      info "$vm: replaced existing snapshot '$name'"
+    fi
+    virsh_lab snapshot-create-as "$d" --name "$name" --description "$desc" --atomic >/dev/null
+    ok "$vm: snapshot '$name' created"
+  done
+  if [[ ${#was_running[@]} -gt 0 && "${SNAP_NO_START:-}" != 1 ]]; then
+    info "starting ${was_running[*]} again"
+    vagrant up --no-provision "${was_running[@]}"
+  fi
+}
+
+snapshot_restore() { # name vm...
+  local name="$1"; shift
+  local vm d
+  for vm in "$@"; do snap_exists "$vm" "$name" || die "$vm has no snapshot '$name' (./lab snapshot list $vm)"; done
+  step "Restore snapshot '$name': $*"
+  for vm in "$@"; do
+    d="$(domain_of "$vm")"
+    if [[ "$(dom_state "$vm")" != "shut off" ]]; then
+      virsh_lab destroy "$d" >/dev/null 2>&1 || true   # state is discarded anyway
+      wait_shutoff "$vm" 60 || die "$vm did not power off"
+    fi
+    virsh_lab snapshot-revert "$d" --snapshotname "$name" >/dev/null
+    ok "$vm: reverted to '$name'"
+  done
+  if [[ "${SNAP_NO_START:-}" != 1 ]]; then
+    info "booting $* (waiting for WinRM)"
+    vagrant up --no-provision "$@"
+    ok "restored and running: $*"
+  fi
+}
+
+snapshot_list() { # vm...
+  local vm d
+  for vm in "$@"; do
+    d="$(domain_of "$vm")"
+    printf '\n%s%s%s (%s)\n' "$C_BOLD" "$vm" "$C_RESET" "$d"
+    if ! dom_exists "$vm"; then skip 'not created'; continue; fi
+    local names; names="$(virsh_lab snapshot-list "$d" --name 2>/dev/null | sed '/^$/d')"
+    if [[ -z "$names" ]]; then skip 'no snapshots'; continue; fi
+    local n
+    while read -r n; do
+      local created desc
+      created="$(virsh_lab snapshot-info "$d" --snapshotname "$n" 2>/dev/null | awk -F': *' '/^Creation Time/{print $2}' || true)"
+      desc="$(virsh_lab snapshot-dumpxml "$d" --snapshotname "$n" 2>/dev/null | sed -n 's:.*<description>\(.*\)</description>.*:\1:p' | head -1 || true)"
+      printf '    %-18s %-26s %s\n' "$n" "${created:-?}" "$desc"
+    done <<<"$names"
+  done
+}
+
+snapshot_delete() { # name vm...
+  local name="$1"; shift
+  local vm
+  for vm in "$@"; do
+    if snap_exists "$vm" "$name"; then
+      virsh_lab snapshot-delete "$(domain_of "$vm")" --snapshotname "$name" >/dev/null
+      ok "$vm: snapshot '$name' deleted"
+    else
+      skip "$vm has no snapshot '$name'"
+    fi
+  done
+}
+
+patch_phase_names() { # comma list of phase-2 provisioners (baseline VMs define updates-N as no-ops)
+  local names=() n passes
+  passes="$(update_passes)"
+  for ((n = 1; n <= passes; n++)); do names+=("updates-$n"); done
+  names+=(updates-scan verify-app inventory)
+  (IFS=,; echo "${names[*]}")
+}
+
+# --------------------------------------------------------------- commands
+cmd_up() {
+  resolve_vms "$@"; local vms=("${VMS[@]}")
+  vagrant box list 2>/dev/null | grep -q "^${BOX_NAME} .*libvirt" || die "box $BOX_NAME not installed (./lab box)"
+  banner "WinLab up: ${vms[*]}"
+  check_data_dir_healthy
+  local start; start=$(date +%s)
+
+  local todo=()
+  for vm in "${vms[@]}"; do
+    if dom_exists "$vm" && snap_exists "$vm" "$SNAP_PROVISIONED"; then
+      ok "$vm already provisioned (snapshot '$SNAP_PROVISIONED' exists): starting it"
+      vagrant up --no-provision "$vm"
+    else
+      todo+=("$vm")
+    fi
+  done
+  [[ ${#todo[@]} -gt 0 ]] || return 0
+
+  step "Phase 1: create VMs, configure OS, .NET 4.8, IIS and the sample app (${todo[*]})"
+  vagrant up --provider libvirt --provision --provision-with "$CONFIG_PHASE" "${todo[@]}"
+  SNAP_NO_START=1 snapshot_save "$SNAP_CONFIGURED" 'OS, .NET 4.8, IIS, ASP.NET and sample app configured; before Windows updates' "${todo[@]}"
+
+  step "Phase 2: Windows updates, missing-patch scan, verification, inventory (${todo[*]})"
+  info "provisioners: $(patch_phase_names)"
+  # vagrant-libvirt boots and provisions the machines in parallel.
+  vagrant up --provision --provision-with "$(patch_phase_names)" "${todo[@]}" \
+    || die 'phase 2 failed (see output above); fix the cause, then: ./lab snapshot restore all app-configured && ./lab up'
+
+  SNAP_NO_START=0 snapshot_save "$SNAP_PROVISIONED" 'fully provisioned: updates applied (updated role), reports collected' "${todo[@]}"
+  [[ "$(dom_state "${todo[0]}")" == running ]] || vagrant up --no-provision "${todo[@]}"
+
+  python3 "$PROJECT_ROOT/host/compare-inventory.py" --reports "$PROJECT_ROOT/reports" --verify || warn 'verification reported FAIL checks'
+  ok "lab ready in $(( ($(date +%s) - start) / 60 )) min. Reports: $PROJECT_ROOT/reports/"
+  cmd_status
+}
+
+cmd_status() {
+  banner 'WinLab status'
+  printf '    %-6s %-12s %-9s %-12s %-12s %-6s %s\n' VM HOSTNAME ROLE STATE LAB-IP HTTP SNAPSHOTS
+  local vm
+  for vm in $(all_vms); do
+    local state ip snaps http
+    state="$(dom_state "$vm")"; [[ -n "$state" ]] || state='not created'
+    ip="$(vm_field "$vm" lab_ip)"
+    snaps="$(virsh_lab snapshot-list "$(domain_of "$vm")" --name 2>/dev/null | sed '/^$/d' | paste -sd, - || true)"
+    http='-'
+    if [[ "$state" == running ]]; then
+      if curl -fs -m 4 "http://$ip:$(vm_field "$vm" http_port)/health.aspx" | grep -q 'status=OK'; then http="${C_GREEN}OK${C_RESET}"; else http="${C_YELLOW}down${C_RESET}"; fi
+    fi
+    printf '    %-6s %-12s %-9s %-12s %-12s %-6b %s\n' "$vm" "$(vm_field "$vm" hostname)" "$(vm_field "$vm" role)" \
+      "$state" "$ip" "$http" "${snaps:--}"
+  done
+  echo
+  info "sample app: http://<lab-ip>:$(vm_field "$(all_vms | head -1)" http_port)/   (Windows auth: /secure/)"
+  info "credentials: $WIN_USERNAME / (WIN_PASSWORD in config)   RDP: ./lab rdp <vm>"
+}
+
+cmd_destroy() {
+  resolve_vms "$@"; local vms=("${VMS[@]}")
+  step "Destroy ${vms[*]}"
+  local vm d s
+  for vm in "${vms[@]}"; do
+    d="$(domain_of "$vm")"
+    if dom_exists "$vm"; then
+      for s in $(virsh_lab snapshot-list "$d" --name 2>/dev/null); do
+        virsh_lab snapshot-delete "$d" --snapshotname "$s" >/dev/null 2>&1 \
+          || virsh_lab snapshot-delete "$d" --snapshotname "$s" --metadata >/dev/null
+        info "$vm: snapshot '$s' deleted"
+      done
+    fi
+  done
+  vagrant destroy -f "${vms[@]}"
+  for vm in "${vms[@]}"; do
+    local nv="/var/lib/libvirt/qemu/nvram/winlab-${vm}_VARS.fd"
+    if sudo -n test -e "$nv" 2>/dev/null; then
+      sudo -n rm -f -- "$nv" && ok "$vm: UEFI variable store removed" || warn "could not remove $nv"
+    fi
+  done
+  ok "destroyed: ${vms[*]}"
+}
+
+cmd_rdp() {
+  [[ $# -ge 1 ]] || die 'usage: ./lab rdp <vm>'
+  local vm="$1" ip client
+  resolve_vms "$vm"
+  ip="$(vm_field "$vm" lab_ip)"
+  for client in xfreerdp3 sdl-freerdp3 xfreerdp sdl-freerdp wlfreerdp; do command -v "$client" >/dev/null && break; client=''; done
+  [[ -n "$client" ]] || die "no FreeRDP client found; install freerdp or connect any RDP client to $ip:3389"
+  info "$client -> $ip ($WIN_USERNAME)"
+  exec "$client" "/v:$ip" "/u:$WIN_USERNAME" "/p:$WIN_PASSWORD" "/d:$(vm_field "$vm" hostname)" /cert:ignore /dynamic-resolution +clipboard
+}
+
+cmd_ps() {
+  [[ $# -ge 2 ]] || die 'usage: ./lab ps <vm> <powershell command>'
+  local vm="$1"; shift
+  resolve_vms "$vm"
+  vagrant winrm "$vm" --shell powershell --elevated --command "$*"
+}
+
+cmd_console() {
+  [[ $# -ge 1 ]] || die 'usage: ./lab console <vm>'
+  local d; d="$(domain_of "$1")"
+  if command -v virt-viewer >/dev/null && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+    exec virt-viewer -c "$LIBVIRT_URI" "$d"
+  fi
+  local vnc; vnc="$(virsh_lab vncdisplay "$d" 2>/dev/null || true)"
+  [[ -n "$vnc" ]] || die "$1 is not running"
+  info "VNC console of $1 listens on $vnc (localhost only)"
+  info "from another machine: ssh -L 5900:${vnc%:*}:$((5900 + ${vnc##*:})) $(hostname) then connect a viewer to localhost:5900"
+}
+
+cmd_reports() {
+  resolve_vms "$@"; local vms=("${VMS[@]}")
+  step "Collect inventories: ${vms[*]}"
+  vagrant provision --provision-with updates-scan,verify-app,inventory "${vms[@]}"
+  cmd_compare
+}
+
+cmd_compare() {
+  python3 "$PROJECT_ROOT/host/compare-inventory.py" --reports "$PROJECT_ROOT/reports" \
+    --baseline "$(python3 -c 'import sys,yaml;print(yaml.safe_load(open(sys.argv[1])).get("reports",{}).get("baseline","vm01"))' config/lab.yml)" \
+    --updated  "$(python3 -c 'import sys,yaml;print(yaml.safe_load(open(sys.argv[1])).get("reports",{}).get("updated","vm02"))' config/lab.yml)"
+}
+
+cmd_doctor() {
+  banner 'WinLab doctor'
+  local c
+  step 'Tools'
+  for c in virsh qemu-img packer vagrant xorriso curl python3; do
+    if command -v "$c" >/dev/null; then ok "$c: $(command -v "$c")"; else fail "$c missing"; fi
+  done
+  python3 -c 'import yaml' 2>/dev/null && ok 'python3 yaml module' || fail 'python3 PyYAML missing'
+  vagrant plugin list 2>/dev/null | grep -q '^vagrant-libvirt ' && ok "$(vagrant plugin list | grep '^vagrant-libvirt ')" || fail 'vagrant-libvirt plugin missing'
+  step 'Virtualisation'
+  [[ -r /dev/kvm && -w /dev/kvm ]] && ok '/dev/kvm accessible' || fail '/dev/kvm not accessible'
+  detect_ovmf && ok "OVMF: $OVMF_CODE"
+  lsmod | grep -q '^vmmon' && warn 'VMware vmmon loaded: do not run VMware and KVM VMs at the same time' || true
+  step 'libvirt'
+  virsh_lab uri >/dev/null 2>&1 && ok "connected to $LIBVIRT_URI" || fail "cannot connect to $LIBVIRT_URI"
+  virsh_lab pool-info "$LIBVIRT_POOL" >/dev/null 2>&1 && ok "pool $LIBVIRT_POOL" || fail "pool $LIBVIRT_POOL missing (./lab host-setup)"
+  for c in winlab-nat winlab-lab; do
+    [[ "$(virsh_lab net-info "$c" 2>/dev/null | awk '/^Active:/{print $2}')" == yes ]] && ok "network $c active" || fail "network $c missing/inactive (./lab host-setup)"
+  done
+  step 'Media and box'
+  [[ -s "$WIN_ISO_PATH" ]] && ok "$WIN_ISO_PATH" || warn "Windows ISO missing (./lab media)"
+  [[ -s "$VIRTIO_ISO_PATH" ]] && ok "$VIRTIO_ISO_PATH" || warn "virtio-win ISO missing (./lab media)"
+  vagrant box list 2>/dev/null | grep -q "^${BOX_NAME} .*libvirt" && ok "box $BOX_NAME" || warn "box $BOX_NAME not built (./lab box)"
+  step 'Data directory'
+  ( check_data_dir_healthy ) || true
+  step 'Disk space'
+  df -h "$LAB_DATA_DIR" "${VAGRANT_HOME:-$HOME/.vagrant.d}" 2>/dev/null | sed 's/^/    /'
+}
+
+cmd_clean() {
+  step "Clean $BUILD_DIR (ISOs and VirtIO driver set are kept)"
+  local d
+  for d in packer-output box cd tmp; do safe_rm_dir "$BUILD_DIR/$d"; done
+  rm -f -- "$BUILD_DIR/winlab-win2022.box" "$BUILD_DIR/OVMF_VARS.fd"
+  ok 'done'
+}
+
+# --------------------------------------------------------------- dispatch
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  deps)        exec "$PROJECT_ROOT/host/install-deps.sh" ;;
+  host-setup)  exec "$PROJECT_ROOT/host/configure-libvirt.sh" ;;
+  media)       exec "$PROJECT_ROOT/host/prepare-media.sh" ;;
+  box)         exec "$PROJECT_ROOT/host/build-box.sh" "$@" ;;
+  setup)       "$PROJECT_ROOT/host/configure-libvirt.sh" && "$PROJECT_ROOT/host/prepare-media.sh" && exec "$PROJECT_ROOT/host/build-box.sh" "$@" ;;
+  up)          cmd_up "$@" ;;
+  start)       resolve_vms "$@"; vagrant up --no-provision "${VMS[@]}" ;;
+  halt|stop)   resolve_vms "$@"; graceful_halt "${VMS[@]}" ;;
+  provision)   vagrant provision "$@" ;;
+  status)      cmd_status ;;
+  destroy)     cmd_destroy "$@" ;;
+  rebuild)     cmd_destroy "$@"; cmd_up "$@" ;;
+  snapshot|snap)
+    sub="${1:-list}"; shift || true
+    case "$sub" in
+      save)    [[ $# -ge 2 ]] || die 'usage: ./lab snapshot save <vm|all> <name> [description]'
+               target="$1" name="$2"; desc="${3:-manual snapshot $(date '+%Y-%m-%d %H:%M')}"
+               resolve_vms "$target"; snapshot_save "$name" "$desc" "${VMS[@]}" ;;
+      restore|revert)
+               [[ $# -ge 2 ]] || die 'usage: ./lab snapshot restore <vm|all> <name>'
+               resolve_vms "$1"; snapshot_restore "$2" "${VMS[@]}" ;;
+      delete|rm)
+               [[ $# -ge 2 ]] || die 'usage: ./lab snapshot delete <vm|all> <name>'
+               resolve_vms "$1"; snapshot_delete "$2" "${VMS[@]}" ;;
+      list|ls) resolve_vms "$@"; snapshot_list "${VMS[@]}" ;;
+      *)       die "unknown snapshot command '$sub' (save, list, restore, delete)" ;;
+    esac ;;
+  reset)       resolve_vms "${1:-all}"; snapshot_restore "${2:-$SNAP_PROVISIONED}" "${VMS[@]}" ;;
+  rdp)         cmd_rdp "$@" ;;
+  ps|winrm)    cmd_ps "$@" ;;
+  console|vnc) cmd_console "$@" ;;
+  reports)     cmd_reports "$@" ;;
+  compare)     cmd_compare ;;
+  verify)      python3 "$PROJECT_ROOT/host/compare-inventory.py" --reports "$PROJECT_ROOT/reports" --verify ;;
+  screenshot)
+    port="$(grep -oE 'vnc://127\.0\.0\.1:[0-9]+' "$BUILD_DIR/box-build.log" "$BUILD_DIR/packer.log" 2>/dev/null | tail -1 | sed 's/.*://' || true)"
+    [[ -n "$port" ]] || die 'no running box build found (Packer prints its VNC port in the build log)'
+    out="${1:-$PROJECT_ROOT/build-screen.png}"
+    python3 -I "$PROJECT_ROOT/host/vnc-screenshot.py" 127.0.0.1 "$port" "$out" && ok "saved $out" ;;
+  doctor)      cmd_doctor ;;
+  clean)       cmd_clean ;;
+  help|-h|--help) usage ;;
+  *)           usage; die "unknown command '$cmd'" ;;
+esac

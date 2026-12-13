@@ -1,0 +1,48 @@
+# -----------------------------------------------------------------------------
+# WinLab virtual machines (read by the Vagrantfile).
+#
+# Networking (defined in config/libvirt/*.xml, created by `./lab host-setup`):
+#   winlab-nat  10.77.0.0/24  NAT, outbound only. Vagrant/WinRM + Windows Update.
+#   winlab-lab  10.78.0.0/24  isolated (no forwarding). Host <-> VM, VM <-> VM.
+# Fixed addresses come from DHCP reservations keyed on the MACs below; if you
+# change a MAC or IP here, change the matching <host> entry in the XML too.
+# -----------------------------------------------------------------------------
+
+defaults:
+  cpus: 2
+  memory_mb: 4096
+  disk_gb: 60            # >= BOX_DISK_GB; C: is extended automatically
+  http_port: 8080        # sample ASP.NET site
+  harden_winrm: true     # disable Basic auth + unencrypted WinRM after first boot
+  disable_ie_esc: true   # IE Enhanced Security off (lab convenience)
+
+vms:
+  - name: vm01
+    hostname: WINLAB-BASE
+    role: baseline        # IIS + ASP.NET + .NET 4.8, no Windows updates
+    install_updates: false
+    mgmt_mac: "52:54:00:77:00:11"
+    mgmt_ip: 10.77.0.11
+    lab_mac: "52:54:00:78:00:11"
+    lab_ip: 10.78.0.11
+
+  - name: vm02
+    hostname: WINLAB-UPD
+    role: updated         # same build + Microsoft security updates
+    install_updates: true
+    mgmt_mac: "52:54:00:77:00:12"
+    mgmt_ip: 10.77.0.12
+    lab_mac: "52:54:00:78:00:12"
+    lab_ip: 10.78.0.12
+
+updates:
+  # Windows Update classifications to install on "updated" VMs.
+  # Use [All] for everything (excludes optional/preview and driver updates).
+  categories: ["Security Updates", "Critical Updates"]
+  # Install/reboot cycles. Each pass searches, installs and reboots; passes
+  # with nothing left to do finish in about a minute.
+  passes: 3
+
+reports:
+  baseline: vm01
+  updated: vm02

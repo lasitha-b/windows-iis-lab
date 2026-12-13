@@ -1,0 +1,18 @@
+<!--
+  WinLab management network: NAT (outbound only, no inbound from outside the
+  host). Vagrant talks WinRM over this network; updated VMs reach Windows Update.
+  Reservations must match mgmt_mac / mgmt_ip in config/lab.yml.
+-->
+<network>
+  <name>winlab-nat</name>
+  <forward mode='nat'/>
+  <bridge name='virbr-wlnat' stp='on' delay='0'/>
+  <domain name='nat.winlab.internal' localOnly='yes'/>
+  <ip address='10.77.0.1' netmask='255.255.255.0'>
+    <dhcp>
+      <range start='10.77.0.100' end='10.77.0.199'/>
+      <host mac='52:54:00:77:00:11' name='winlab-base' ip='10.77.0.11'/>
+      <host mac='52:54:00:77:00:12' name='winlab-upd' ip='10.77.0.12'/>
+    </dhcp>
+  </ip>
+</network>

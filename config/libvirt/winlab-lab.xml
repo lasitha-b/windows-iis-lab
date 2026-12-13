@@ -1,0 +1,17 @@
+<!--
+  WinLab lab network: isolated (no <forward>), so no route to the LAN or the
+  internet. The host sits at 10.78.0.1 and reaches the servers on fixed IPs.
+  Reservations must match lab_mac / lab_ip in config/lab.yml.
+-->
+<network>
+  <name>winlab-lab</name>
+  <bridge name='virbr-wllab' stp='on' delay='0'/>
+  <domain name='lab.winlab.internal' localOnly='yes'/>
+  <ip address='10.78.0.1' netmask='255.255.255.0'>
+    <dhcp>
+      <range start='10.78.0.100' end='10.78.0.199'/>
+      <host mac='52:54:00:78:00:11' name='winlab-base' ip='10.78.0.11'/>
+      <host mac='52:54:00:78:00:12' name='winlab-upd' ip='10.78.0.12'/>
+    </dhcp>
+  </ip>
+</network>
